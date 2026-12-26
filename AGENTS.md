@@ -6,7 +6,7 @@ This file provides guidance to coding agents when working with code in this repo
 
 - Run the tests with `node --test`. They run the action on local repositories, with a stand-in for `gh`.
 - The action holds a token that can write to a repository. It uses `git`, `gh`, `npm` and Node.js itself, and no package.
-- `golyze/golyze-vscode` uses the action, and `golyze/golyze` will. Add an input only when one of them needs it.
+- `golyze/golyze` and `golyze/golyze-vscode` use the action. Add an input only when one of them needs it.
 - `uses:` lines stay on version tags, and `.github/workflows/actions.lock` pins them to commits. After adding or changing a `uses:` line, run `gh actions-lock` and commit the updated lockfile.
 
 ## Releases
