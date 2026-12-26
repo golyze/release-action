@@ -1,0 +1,16 @@
+name: golyze release
+description: Keeps a release pull request, and tags and drafts the release that it merged. For the repositories of golyze only.
+inputs:
+  version-file:
+    description: package.json, whose lockfile is updated too, or a file that holds only the version
+    default: package.json
+  paths:
+    description: The files that reach users, as one git pathspec a line
+  title:
+    description: Only check this title of a pull request
+outputs:
+  tags:
+    description: The tags whose release is still a draft, separated by spaces
+runs:
+  using: node24
+  main: release.mjs
