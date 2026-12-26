@@ -1,4 +1,4 @@
-import { execFileSync, spawnSync } from 'node:child_process';
+import { execFileSync } from 'node:child_process';
 import { appendFileSync, readFileSync, realpathSync, writeFileSync } from 'node:fs';
 import { basename, dirname } from 'node:path';
 import { pathToFileURL } from 'node:url';
@@ -115,10 +115,11 @@ function pushedBranchMergesTo({ expected, base }) {
 }
 
 function currentReleaseStatus(tag) {
-  const { status, stdout, stderr, error } = spawnSync('gh', ['release', 'view', tag, '--json', 'isDraft', '--jq', '.isDraft'], { encoding: 'utf8' });
-  if (status === 0) return stdout.trim() === 'true' ? 'draft' : 'published';
-  if (stderr?.includes('release not found')) return 'missing';
-  throw new Error(`cannot read the release ${tag}: ${stderr ?? error}`);
+  const query = 'query($owner: String!, $name: String!, $tag: String!) { repository(owner: $owner, name: $name) { release(tagName: $tag) { isDraft } } }';
+  const repository = gh('api', 'graphql', '-F', 'owner={owner}', '-F', 'name={repo}', '-f', `tag=${tag}`, '-f', `query=${query}`, '--jq', '.data.repository');
+  const { release } = JSON.parse(repository);
+  if (release === null) return 'missing';
+  return release.isDraft ? 'draft' : 'published';
 }
 
 function createDraft({ tag, previousTag, paths }) {
@@ -131,11 +132,11 @@ function createDraft({ tag, previousTag, paths }) {
 }
 
 function ensureNewestHasRelease([tag, previousTag], paths) {
-  if (!tag) return 'missing';
+  if (!tag) return {};
   const status = currentReleaseStatus(tag);
-  if (status !== 'missing') return status;
+  if (status !== 'missing') return { [tag]: status };
   createDraft({ tag, previousTag, paths });
-  return 'draft';
+  return { [tag]: 'draft' };
 }
 
 const draftTagsInLaggingList = () =>
@@ -169,14 +170,14 @@ function tagAndDraftMergedVersion({ versionFile, paths }) {
   const earlierTags = versionTagsNewestFirst();
   const earlierStatus = ensureNewestHasRelease(earlierTags, paths);
   const mergedVersion = tagMergedVersion(versionFile, earlierTags[0]);
-  if (!mergedVersion) return { tags: earlierTags, newestStatus: earlierStatus };
+  if (!mergedVersion) return { tags: earlierTags, knownStatuses: earlierStatus };
   const tags = [mergedVersion, ...earlierTags];
-  return { tags, newestStatus: ensureNewestHasRelease(tags, paths) };
+  return { tags, knownStatuses: { ...earlierStatus, ...ensureNewestHasRelease(tags, paths) } };
 }
 
-function outputDraftTags({ tags: [newest, ...older], newestStatus }) {
+function outputDraftTags({ tags, knownStatuses }) {
   const listed = draftTagsInLaggingList();
-  const drafts = [...(newestStatus === 'draft' ? [newest] : []), ...older.filter((tag) => listed.includes(tag))];
+  const drafts = tags.filter((tag) => (tag in knownStatuses ? knownStatuses[tag] === 'draft' : listed.includes(tag)));
   appendFileSync(process.env.GITHUB_OUTPUT, `tags=${drafts.join(' ')}\n`);
 }
 
