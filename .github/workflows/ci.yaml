@@ -23,7 +23,7 @@ jobs:
       - uses: actions/checkout@v6.0.2
         with:
           persist-credentials: false
-      # The release that `using: node24` in action.yml stands for.
+      # The release that `using: node24` in action.yaml stands for.
       - uses: actions/setup-node@v7.2.0
         with:
           node-version: 24
