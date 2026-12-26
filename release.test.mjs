@@ -4,7 +4,7 @@ import { chmodSync, existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, sy
 import { tmpdir } from 'node:os';
 import { dirname, join } from 'node:path';
 import { test } from 'node:test';
-import { compare, describe, next, parse } from './release.mjs';
+import { compareVersions, describeRelease, nextVersion, parseConventionalCommit } from './release.mjs';
 
 const script = join(import.meta.dirname, 'release.mjs');
 
@@ -139,13 +139,13 @@ test('the next version', () => {
     ['v0.1.0', ['revert: feat: a'], 'v0.1.1'],
     ['v0.1.3', ['perf: b', 'fix!: a'], 'v0.2.0'],
     ['v0.1.3', ['refactor: a\n\ntext\n\nBREAKING CHANGE: b'], 'v0.2.0'],
-  ]) assert.equal(next(last, messages.map(parse)), want, `${messages} after ${last}`);
-  assert.throws(() => next('v1.4.2', [parse('fix: b')]), /not decided/);
-  assert.ok(compare('v0.0.10', 'v0.0.9') > 0 && compare('v0.1.0', 'v0.0.9') > 0 && compare('v1.0.0', 'v1.0.0') === 0);
+  ]) assert.equal(nextVersion(last, messages.map(parseConventionalCommit)), want, `${messages} after ${last}`);
+  assert.throws(() => nextVersion('v1.4.2', [parseConventionalCommit('fix: b')]), /not decided/);
+  assert.ok(compareVersions('v0.0.10', 'v0.0.9') > 0 && compareVersions('v0.1.0', 'v0.0.9') > 0 && compareVersions('v1.0.0', 'v1.0.0') === 0);
 });
 
 test('the text of the pull request', () => {
-  assert.equal(describe('v0.2.0', ['feat: a', 'fix!: b', 'fix: c'].map(parse)), `Merging this releases v0.2.0, once CI passes on \`main\`.
+  assert.equal(describeRelease('v0.2.0', ['feat: a', 'fix!: b', 'fix: c'].map(parseConventionalCommit)), `Merging this releases v0.2.0, once CI passes on \`main\`.
 
 ## Breaking changes
 

@@ -45,8 +45,8 @@ The output `tags` has the tags whose release is still a draft, separated by spac
 ## What it does
 
 - **Release pull request**: it comes from the branch `release/next`, raises the version and lists the changes since the last tag. A commit counts when it changed `paths` and is a `feat`, `fix`, `perf` or `revert`, or a breaking change. The pull request is closed when nothing is left to release.
-- **Version**: `0.0.x` goes up by a patch. From `0.1.0`, a `feat` or a breaking change raises the minor version, and other changes the patch. After `1.0.0` it stops with an error, because the rule is not decided.
-- **Tag and draft**: when the version file has a newer version than the last tag, that commit gets the tag, and a draft release with generated notes. A maintainer can set the version by hand to the next patch, minor or major version; any other newer version is an error.
-- **Repeating**: each run makes up for one that failed. A run on a commit that is no longer the tip of `main` does nothing, because the newer commit has a run of its own.
+- **Version**: `0.0.x` is for trying the release itself, so it only goes up by a patch until a maintainer sets another version by hand. From `0.1.0`, a `feat` or a breaking change raises the minor version, and other changes the patch. After `1.0.0` it stops with an error, because the rule is not decided.
+- **Tag and draft**: when the version file has a newer version than the last tag, that commit gets the tag, and a draft release with generated notes. A maintainer can set the version by hand to the next patch, minor or major version; any other newer version is an error, because a tag cannot be taken back.
+- **Repeating**: the version file and the tags are the only state, so each run makes up for one that failed. A run on a commit that is no longer the tip of `main` does nothing, because the newer commit has a run of its own.
 
 A commit message follows [Conventional Commits](https://www.conventionalcommits.org). `!` or a `BREAKING CHANGE:` footer marks a breaking change.
