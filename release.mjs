@@ -119,7 +119,7 @@ function propose(version, changes, versionFile, open) {
   git('switch', '--quiet', '--force-create', branch);
   writeVersion(versionFile, version);
   git('commit', '--quiet', '--all', '--message', `chore(release): ${version}`);
-  if (!open || !isUpToDate('HEAD')) git('push', '--quiet', '--force', 'origin', branch);
+  if (!open || !isUpToDate('HEAD')) git('push', '--quiet', '--force', 'origin', `HEAD:refs/heads/${branch}`);
   const text = ['--title', `chore(release): ${version}`, '--body', describe(version, changes)];
   if (open) gh('pr', 'edit', open, ...text);
   else gh('pr', 'create', '--base', 'main', '--head', branch, ...text);

@@ -366,6 +366,7 @@ test('other tags', (t) => {
   for (const tag of ['v0.0.9', 'v0.0.10', 'v0.0.2', 'v1', 'v0.0.11-rc.1']) r.git('tag', tag);
   r.publish('v0.0.10');
   r.commit('fix: two');
+  r.git('tag', 'release/next');
   // A tag that is not on main counts neither as the last one nor as a draft.
   r.git('tag', 'v0.0.12', r.git('commit-tree', 'HEAD^{tree}', '-m', 'elsewhere'));
   r.state = { ...r.state, releases: { ...r.state.releases, 'v0.0.12': true } };
