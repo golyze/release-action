@@ -9,7 +9,8 @@ import { compare, describe, next, parse } from './release.mjs';
 const script = join(import.meta.dirname, 'release.mjs');
 
 // Stands in for GitHub: a release is "true" for a draft and "false" otherwise,
-// the next list leaves out a draft made just before, and FAIL makes the calls that start with it fail.
+// the next list leaves out a draft made just before, 8 is the pull request of a
+// fork, and FAIL makes the calls that start with it fail.
 const gh = `#!/usr/bin/env node
 const { readFileSync, writeFileSync } = require('node:fs');
 const args = process.argv.slice(2), call = args.slice(0, 2).join(' ');
@@ -31,6 +32,8 @@ else if (call === 'release create') {
   state.unlisted = args[2];
   state.notes = args.slice(2).join(' ');
 } else if (call === 'api repos/{owner}/{repo}/pulls?state=open&base=main&head={owner}:release/next') console.log(state.title ? 7 : '');
+else if (call === 'pr list') console.log(state.fork ? 8 : state.title ? 7 : '');
+else if (args[0] === 'pr' && args[2] === '8') fail('changed the pull request of a fork');
 else if (call === 'pr create' || call === 'pr edit') Object.assign(state, { title: value('--title'), body: value('--body') });
 else if (call === 'pr close') state.title = '';
 else fail('unexpected: ' + args.join(' '));
@@ -385,4 +388,33 @@ test('hostile messages', (t) => {
   r.want('v0.0.1', '');
   assert.equal(r.git('ls-remote', '--tags', 'origin').split('\n').length, 1);
   assert.ok(!existsSync(join(r.work, 'pwned')));
+});
+
+test('a draft that the list of releases leaves out', (t) => {
+  const r = new Repo(t);
+  r.commit('feat: one');
+  r.setVersion('0.0.1');
+  r.want('v0.0.1', '');
+  r.state = { ...r.state, unlisted: 'v0.0.1' };
+  r.want('v0.0.1', '');
+});
+
+test('a pull request from the branch of a fork with the same name', (t) => {
+  const r = new Repo(t);
+  r.state = { ...r.state, fork: true };
+  r.commit('feat: one');
+  r.want('', 'chore(release): v0.0.1');
+  r.commit('fix: two');
+  r.want('', 'chore(release): v0.0.1');
+});
+
+test('the notes of an interrupted run leave out later changes', (t) => {
+  const r = new Repo(t);
+  r.commit('feat!: one');
+  r.setVersion('0.0.1');
+  assert.ok(!r.run({ FAIL: 'release create' }).ok);
+  r.commit('feat!: later');
+  r.want('v0.0.1', 'chore(release): v0.0.2');
+  assert.match(r.state.notes, /feat!: one/);
+  assert.doesNotMatch(r.state.notes, /later/);
 });
