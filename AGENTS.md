@@ -2,7 +2,7 @@
 
 This file provides guidance to coding agents when working with code in this repository.
 
-[README.md](README.md) says what the action does. `release.mjs` is all of its code, and `action.yml` declares it.
+[README.md](README.md) says what the action does. `release.mjs` is all of its code, and `action.yaml` declares it.
 
 - Run the tests with `node --test`. They run the action on local repositories, with a stand-in for `gh`.
 - The action holds a token that can write to a repository. It uses `git`, `gh`, `npm` and Node.js itself, and no package.
@@ -16,3 +16,5 @@ An administrator creates a release on GitHub with a new tag, such as `v1.2.3`, o
 ## Commits and PRs
 
 Use Conventional Commits, also for the title of a PR, which becomes the commit on `main`. All committed artifacts are written in English.
+
+Take a change as far as an open PR without asking first. Merging it is up to an administrator.
