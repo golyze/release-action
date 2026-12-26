@@ -1,0 +1,388 @@
+import assert from 'node:assert/strict';
+import { execFileSync, spawnSync } from 'node:child_process';
+import { chmodSync, existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, symlinkSync, writeFileSync } from 'node:fs';
+import { tmpdir } from 'node:os';
+import { dirname, join } from 'node:path';
+import { test } from 'node:test';
+import { compare, describe, next, parse } from './release.mjs';
+
+const script = join(import.meta.dirname, 'release.mjs');
+
+// Stands in for GitHub: a release is "true" for a draft and "false" otherwise,
+// the next list leaves out a draft made just before, and FAIL makes the calls that start with it fail.
+const gh = `#!/usr/bin/env node
+const { readFileSync, writeFileSync } = require('node:fs');
+const args = process.argv.slice(2), call = args.slice(0, 2).join(' ');
+const file = process.env.GH_STATE, state = JSON.parse(readFileSync(file, 'utf8'));
+const value = (name) => args[args.indexOf(name) + 1];
+const fail = (text) => { console.error(text); process.exit(1); };
+if (process.env.FAIL && call.startsWith(process.env.FAIL)) fail('HTTP 502');
+if (call === 'release list') {
+  console.log(JSON.stringify(Object.entries(state.releases).filter(([tag]) => tag !== state.unlisted).map(([tagName, isDraft]) => ({ tagName, isDraft }))));
+  state.unlisted = '';
+} else if (call === 'release view') {
+  if (!(args[2] in state.releases)) fail('release not found');
+  console.log(state.releases[args[2]]);
+}
+else if (call === 'release create') {
+  if (args[3] !== '--draft' || args[4] !== '--verify-tag') fail('not a draft of a tag');
+  if (args[2] in state.releases) fail('a second release of the tag');
+  state.releases[args[2]] = true;
+  state.unlisted = args[2];
+  state.notes = args.slice(2).join(' ');
+} else if (call === 'api repos/{owner}/{repo}/pulls?state=open&base=main&head={owner}:release/next') console.log(state.title ? 7 : '');
+else if (call === 'pr create' || call === 'pr edit') Object.assign(state, { title: value('--title'), body: value('--body') });
+else if (call === 'pr close') state.title = '';
+else fail('unexpected: ' + args.join(' '));
+writeFileSync(file, JSON.stringify(state));
+`;
+
+class Repo {
+  constructor(t, versionFile = 'VERSION') {
+    this.dir = mkdtempSync(join(tmpdir(), 'release-'));
+    t.after(() => rmSync(this.dir, { recursive: true }));
+    this.versionFile = versionFile;
+    this.work = join(this.dir, 'work');
+    this.stateFile = join(this.dir, 'state.json');
+    this.output = join(this.dir, 'output');
+    this.count = 0;
+    mkdirSync(join(this.dir, 'bin'));
+    writeFileSync(join(this.dir, 'bin', 'gh'), gh);
+    chmodSync(join(this.dir, 'bin', 'gh'), 0o755);
+    this.state = { releases: {}, title: '', body: '', notes: '' };
+    this.env = { ...process.env, PATH: `${join(this.dir, 'bin')}:${process.env.PATH}`, GH_STATE: this.stateFile, GITHUB_OUTPUT: this.output, GIT_CONFIG_GLOBAL: '/dev/null' };
+    for (const who of ['AUTHOR', 'COMMITTER']) Object.assign(this.env, { [`GIT_${who}_NAME`]: 't', [`GIT_${who}_EMAIL`]: 't@example.invalid' });
+    mkdirSync(this.work);
+    this.git('init', '--quiet', '--bare', '--initial-branch=main', join(this.dir, 'origin'));
+    this.git('init', '--quiet', '--initial-branch=main');
+    this.git('remote', 'add', 'origin', join(this.dir, 'origin'));
+    if (versionFile === 'package.json') {
+      const version = { name: 'x', version: '0.0.0' };
+      this.write('package.json', `${JSON.stringify({ ...version, scripts: { version: 'touch pwned' } }, null, 2)}\n`);
+      this.write('package-lock.json', `${JSON.stringify({ ...version, lockfileVersion: 3, packages: { '': version } }, null, 2)}\n`);
+    } else {
+      this.write(versionFile, '0.0.0\n');
+    }
+    this.commit('ci: one', 'ci.yaml');
+  }
+
+  get state() { return JSON.parse(readFileSync(this.stateFile, 'utf8')); }
+  set state(value) { writeFileSync(this.stateFile, JSON.stringify(value)); }
+
+  git(...args) { return execFileSync('git', args, { cwd: this.work, env: this.env, encoding: 'utf8', stdio: ['ignore', 'pipe', 'pipe'] }).trim(); }
+
+  write(name, text) {
+    mkdirSync(dirname(join(this.work, name)), { recursive: true });
+    writeFileSync(join(this.work, name), text);
+  }
+
+  // commit pushes a change of the named files to main.
+  commit(message, ...names) {
+    this.count += 1;
+    for (const name of names.length ? names : ['src/a']) this.write(name, `${this.count}\n`);
+    return this.save(message);
+  }
+
+  save(message) {
+    this.git('add', '--all');
+    this.git('commit', '--quiet', '--message', message);
+    this.git('push', '--quiet', 'origin', 'main');
+    return this.git('rev-parse', 'HEAD');
+  }
+
+  setVersion(version) {
+    this.write(this.versionFile, `${version}\n`);
+    return this.save('chore: set the version');
+  }
+
+  // merge squashes the release pull request into main.
+  merge() {
+    this.git('fetch', '--quiet', 'origin', 'release/next');
+    this.git('merge', '--quiet', '--squash', 'FETCH_HEAD');
+    this.state = { ...this.state, title: '' };
+    return this.save('chore(release): next');
+  }
+
+  publish(tag) { this.state = { ...this.state, releases: { ...this.state.releases, [tag]: false } }; }
+
+  // run runs the action on the tip of main, whose CI passed.
+  run(env = {}) {
+    writeFileSync(this.output, '');
+    const inputs = { 'INPUT_VERSION-FILE': this.versionFile, INPUT_PATHS: ' src\n\n :(exclude)src/test\n' };
+    const { status, stdout, stderr } = spawnSync(process.execPath, [script], { cwd: this.work, env: { ...this.env, ...inputs, ...env }, encoding: 'utf8' });
+    this.git('checkout', '--quiet', '--force', 'main');
+    return { ok: status === 0, log: stdout + stderr, tags: readFileSync(this.output, 'utf8').trim().replace(/^tags=/, '') };
+  }
+
+  // want runs the action, and expects the drafts it hands on and the title of
+  // the open release pull request.
+  want(tags, title) {
+    const result = this.run();
+    assert.ok(result.ok, result.log);
+    assert.deepEqual([result.tags, this.state.title], [tags, title]);
+    return result;
+  }
+
+  tagged(tag) { return this.git('ls-remote', 'origin', `refs/tags/${tag}`).split('\t')[0]; }
+  branch() { return this.git('ls-remote', 'origin', 'refs/heads/release/next').split('\t')[0]; }
+}
+
+test('the next version', () => {
+  for (const [last, messages, want] of [
+    ['v0.0.0', ['feat: a'], 'v0.0.1'],
+    ['v0.0.3', ['feat!: a', 'feat: b', 'fix: c'], 'v0.0.4'],
+    ['v0.1.0', ['feat: a', 'fix: b'], 'v0.2.0'],
+    ['v0.1.0', ['fix(cli): b'], 'v0.1.1'],
+    ['v0.1.0', ['revert: feat: a'], 'v0.1.1'],
+    ['v0.1.3', ['perf: b', 'fix!: a'], 'v0.2.0'],
+    ['v0.1.3', ['refactor: a\n\ntext\n\nBREAKING CHANGE: b'], 'v0.2.0'],
+  ]) assert.equal(next(last, messages.map(parse)), want, `${messages} after ${last}`);
+  assert.throws(() => next('v1.4.2', [parse('fix: b')]), /not decided/);
+  assert.ok(compare('v0.0.10', 'v0.0.9') > 0 && compare('v0.1.0', 'v0.0.9') > 0 && compare('v1.0.0', 'v1.0.0') === 0);
+});
+
+test('the text of the pull request', () => {
+  assert.equal(describe('v0.2.0', ['feat: a', 'fix!: b', 'fix: c'].map(parse)), `Merging this releases v0.2.0, once CI passes on \`main\`.
+
+## Breaking changes
+
+- fix!: b
+
+## Changes
+
+- feat: a
+- fix: c
+`);
+});
+
+test('titles', () => {
+  const check = (title) => spawnSync(process.execPath, [script], { env: { ...process.env, INPUT_TITLE: title }, encoding: 'utf8' });
+  for (const title of ['feat: add a rule', 'fix(worker)!: stop it', 'chore(release): v0.0.1', 'revert: feat: add a rule', 'build(deps): update module a/b to v1.2.3']) assert.equal(check(title).status, 0, title);
+  for (const title of ['Add a rule', 'Feat: add a rule', 'feature: add a rule', 'feat add a rule', 'feat:add a rule', 'feat(): add a rule', 'feat: ', 'Revert "feat: add a rule"', ' ']) {
+    const { status, stdout } = check(title);
+    assert.equal(status, 1, title);
+    assert.match(stdout, /^::error::.*\n$/);
+  }
+});
+
+test('a path to the action through a link', (t) => {
+  const dir = mkdtempSync(join(tmpdir(), 'release-'));
+  t.after(() => rmSync(dir, { recursive: true }));
+  symlinkSync(import.meta.dirname, join(dir, 'link'));
+  assert.equal(spawnSync(process.execPath, [join(dir, 'link', 'release.mjs')], { env: { ...process.env, INPUT_TITLE: 'No type' } }).status, 1);
+});
+
+test('without a title or paths it does nothing', (t) => {
+  const r = new Repo(t);
+  r.commit('feat: one');
+  const { ok, log } = r.run({ INPUT_PATHS: '', INPUT_TITLE: '' });
+  assert.ok(!ok && log.includes('set paths'), log);
+  assert.equal(r.branch(), '');
+});
+
+test('a version file that is missing', (t) => {
+  const r = new Repo(t);
+  r.commit('feat: one');
+  assert.ok(!r.run({ 'INPUT_VERSION-FILE': 'VERSIONS' }).ok);
+  assert.equal(r.branch(), '');
+});
+
+test('it uses no package', () => {
+  const names = [...readFileSync(script, 'utf8').matchAll(/(?:from|import|require)\s*\(?\s*'([^']+)'/g)].map((m) => m[1]);
+  assert.ok(names.length && names.every((name) => name.startsWith('node:')), names.join());
+});
+
+test('a release', (t) => {
+  const r = new Repo(t);
+  r.commit('feat: one');
+  r.want('', 'chore(release): v0.0.1');
+  const merged = r.merge();
+  r.want('v0.0.1', '');
+  assert.equal(r.tagged('v0.0.1'), merged);
+  r.publish('v0.0.1');
+  r.commit('ci: two', 'ci.yaml');
+  r.want('', '');
+  r.commit('feat!: three');
+  r.want('', 'chore(release): v0.0.2');
+  assert.match(r.state.body, /## Breaking changes\n\n- feat!: three/);
+  assert.doesNotMatch(r.state.body, /one/);
+  r.merge();
+  r.want('v0.0.2', '');
+  assert.ok(r.state.notes.includes('--notes-start-tag v0.0.1 --notes ## Breaking changes\n\n- feat!: three'), r.state.notes);
+});
+
+test('a release of an npm package', (t) => {
+  const r = new Repo(t, 'package.json');
+  r.commit('feat: one');
+  r.want('', 'chore(release): v0.0.1');
+  assert.equal(r.git('diff', '--name-only', 'main', 'origin/release/next'), 'package-lock.json\npackage.json');
+  const merged = r.merge();
+  for (const name of ['package.json', 'package-lock.json']) assert.equal(JSON.parse(readFileSync(join(r.work, name), 'utf8')).version, '0.0.1');
+  r.want('v0.0.1', '');
+  assert.equal(r.tagged('v0.0.1'), merged);
+  assert.ok(!existsSync(join(r.work, 'pwned')), 'npm ran a script of the package');
+});
+
+test('files that reach no user', (t) => {
+  const r = new Repo(t);
+  r.commit('fix: one', 'src/test/a');
+  r.commit('feat!: two', 'docs/a');
+  r.commit('refactor: three');
+  r.want('', '');
+  r.commit('refactor!: four');
+  r.want('', 'chore(release): v0.0.1');
+});
+
+// The workflow runs only after CI passed, so a version waits until then.
+test('CI fails on the merged version', (t) => {
+  const r = new Repo(t);
+  r.commit('feat: one');
+  r.want('', 'chore(release): v0.0.1');
+  r.merge();
+  const fixed = r.commit('fix: two');
+  r.want('v0.0.1', '');
+  assert.equal(r.tagged('v0.0.1'), fixed);
+});
+
+test('main has moved on', (t) => {
+  const r = new Repo(t);
+  r.commit('feat: one');
+  r.want('', 'chore(release): v0.0.1');
+  r.merge();
+  r.git('push', '--quiet', 'origin', `${r.git('commit-tree', 'HEAD^{tree}', '-p', 'HEAD', '-m', 'fix: two')}:main`);
+  r.want('', '');
+  assert.equal(r.tagged('v0.0.1'), '');
+});
+
+test('a branch whose name ends like main', (t) => {
+  const r = new Repo(t);
+  const old = r.commit('feat: one');
+  r.git('push', '--quiet', 'origin', `${old}:refs/heads/a/refs/heads/main`);
+  r.commit('fix: two');
+  r.want('', 'chore(release): v0.0.1');
+});
+
+test('an interrupted run', (t) => {
+  for (const step of ['release view', 'release create', 'release list', 'api repos', 'pr create']) {
+    const r = new Repo(t);
+    r.commit('feat: one');
+    r.want('', 'chore(release): v0.0.1');
+    const merged = r.merge();
+    const drafted = step === 'api repos';
+    // Only a run with a new change opens a pull request.
+    if (step === 'pr create') {
+      r.want('v0.0.1', '');
+      r.commit('fix: two');
+    }
+    const failed = r.run({ FAIL: step });
+    assert.ok(!failed.ok, step);
+    if (drafted || step === 'pr create') assert.equal(failed.tags, 'v0.0.1', step);
+    r.want('v0.0.1', step === 'pr create' ? 'chore(release): v0.0.2' : '');
+    assert.equal(r.tagged('v0.0.1'), merged);
+  }
+});
+
+// A version whose publication failed is handed on along with the next one, even
+// when the run that tagged it stopped before the draft.
+test('a skipped publication', (t) => {
+  for (const FAIL of ['', 'release create']) {
+    const r = new Repo(t);
+    r.commit('feat!: one');
+    r.setVersion('0.0.1');
+    // A draft that a person made has no tag yet.
+    r.state = { ...r.state, releases: { 'v9.0.0': true } };
+    assert.equal(r.run({ FAIL }).ok, !FAIL);
+    r.commit('fix: two');
+    r.setVersion('0.0.2');
+    r.want('v0.0.2 v0.0.1', '');
+    r.publish('v0.0.2');
+    r.want('v0.0.1', '');
+  }
+});
+
+test('a version set by hand', (t) => {
+  for (const [version, ok, tag] of [['0.0.2', true, 'v0.0.2'], ['0.1.0', true, 'v0.1.0'], ['1.0.0', true, 'v1.0.0'], ['0.0.3', false, ''], ['0.2.0', false, ''], ['v0.1.0', false, ''], ['next', false, ''], ['0.0.0', true, '']]) {
+    const r = new Repo(t);
+    r.commit('feat: one');
+    r.setVersion('0.0.1');
+    r.want('v0.0.1', '');
+    r.publish('v0.0.1');
+    r.setVersion(version);
+    const result = r.run();
+    assert.deepEqual([result.ok, result.tags], [ok, tag], `${version}: ${result.log}`);
+  }
+});
+
+test('a version set by hand closes the pull request', (t) => {
+  const r = new Repo(t);
+  r.commit('feat: one');
+  r.want('', 'chore(release): v0.0.1');
+  r.setVersion('0.1.0');
+  r.want('v0.1.0', '');
+  r.publish('v0.1.0');
+  r.commit('feat: two');
+  r.want('', 'chore(release): v0.2.0');
+});
+
+test('a pull request that is right is left alone', (t) => {
+  for (const file of ['VERSION', 'package.json']) {
+    const r = new Repo(t, file);
+    r.commit('feat: one');
+    r.want('', 'chore(release): v0.0.1');
+    const before = r.branch();
+    r.commit('fix: two');
+    r.want('', 'chore(release): v0.0.1');
+    assert.equal(r.branch(), before);
+    assert.match(r.state.body, /- feat: one\n- fix: two/);
+  }
+});
+
+test('a pull request is put right', (t) => {
+  const r = new Repo(t, 'package.json');
+  r.commit('feat: one');
+  r.want('', 'chore(release): v0.0.1');
+  const add = (name, change) => {
+    r.git('fetch', '--quiet', 'origin', 'release/next');
+    r.git('switch', '--quiet', '--force-create', 'other', 'FETCH_HEAD');
+    r.write(name, change(existsSync(join(r.work, name)) ? readFileSync(join(r.work, name), 'utf8') : ''));
+    r.git('add', '--all');
+    r.git('commit', '--quiet', '--message', 'fix: more');
+    r.git('push', '--quiet', 'origin', 'other:release/next');
+    r.git('switch', '--quiet', 'main');
+  };
+  // The second one is in a file that the pull request changes anyway.
+  for (const [name, change] of [['src/b', () => 'b'], ['package.json', (text) => text.replace('touch pwned', 'other')]]) {
+    add(name, change);
+    r.want('', 'chore(release): v0.0.1');
+    assert.equal(r.git('diff', '--name-only', 'main', 'origin/release/next'), 'package-lock.json\npackage.json');
+    assert.ok(r.git('show', 'origin/release/next:package.json').includes('touch pwned'));
+  }
+});
+
+test('other tags', (t) => {
+  const r = new Repo(t);
+  r.commit('feat: one');
+  r.setVersion('0.0.10');
+  for (const tag of ['v0.0.9', 'v0.0.10', 'v0.0.2', 'v1', 'v0.0.11-rc.1']) r.git('tag', tag);
+  r.publish('v0.0.10');
+  r.commit('fix: two');
+  r.git('tag', 'release/next');
+  // A tag that is not on main counts neither as the last one nor as a draft.
+  r.git('tag', 'v0.0.12', r.git('commit-tree', 'HEAD^{tree}', '-m', 'elsewhere'));
+  r.state = { ...r.state, releases: { ...r.state.releases, 'v0.0.12': true } };
+  r.want('', 'chore(release): v0.0.11');
+});
+
+test('hostile messages', (t) => {
+  const r = new Repo(t);
+  r.commit('fix: $(touch pwned) `touch pwned` ; touch pwned\n\nx\x1ey\x1f\ntags=v9.9.9');
+  r.commit('fix: --draft=false');
+  r.commit('fix: a\rtags=v9.9.9');
+  r.want('', 'chore(release): v0.0.1');
+  assert.ok(!r.state.body.includes('\r'));
+  assert.equal(r.state.body.match(/^- /gm).length, 3);
+  r.merge();
+  r.want('v0.0.1', '');
+  assert.equal(r.git('ls-remote', '--tags', 'origin').split('\n').length, 1);
+  assert.ok(!existsSync(join(r.work, 'pwned')));
+});
