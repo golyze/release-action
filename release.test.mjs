@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict';
 import { execFileSync, spawnSync } from 'node:child_process';
-import { chmodSync, existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
+import { chmodSync, existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, symlinkSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { dirname, join } from 'node:path';
 import { test } from 'node:test';
@@ -9,7 +9,7 @@ import { compare, describe, next, parse } from './release.mjs';
 const script = join(import.meta.dirname, 'release.mjs');
 
 // Stands in for GitHub: a release is "true" for a draft and "false" otherwise,
-// and FAIL makes the calls that start with it fail.
+// the next list leaves out a draft made just before, and FAIL makes the calls that start with it fail.
 const gh = `#!/usr/bin/env node
 const { readFileSync, writeFileSync } = require('node:fs');
 const args = process.argv.slice(2), call = args.slice(0, 2).join(' ');
@@ -17,10 +17,18 @@ const file = process.env.GH_STATE, state = JSON.parse(readFileSync(file, 'utf8')
 const value = (name) => args[args.indexOf(name) + 1];
 const fail = (text) => { console.error(text); process.exit(1); };
 if (process.env.FAIL && call.startsWith(process.env.FAIL)) fail('HTTP 502');
-if (call === 'release list') console.log(JSON.stringify(Object.entries(state.releases).map(([tagName, isDraft]) => ({ tagName, isDraft }))));
+if (call === 'release list') {
+  console.log(JSON.stringify(Object.entries(state.releases).filter(([tag]) => tag !== state.unlisted).map(([tagName, isDraft]) => ({ tagName, isDraft }))));
+  state.unlisted = '';
+} else if (call === 'release view') {
+  if (!(args[2] in state.releases)) fail('release not found');
+  console.log(state.releases[args[2]]);
+}
 else if (call === 'release create') {
   if (args[3] !== '--draft' || args[4] !== '--verify-tag') fail('not a draft of a tag');
+  if (args[2] in state.releases) fail('a second release of the tag');
   state.releases[args[2]] = true;
+  state.unlisted = args[2];
   state.notes = args.slice(2).join(' ');
 } else if (call === 'api repos/{owner}/{repo}/pulls?state=open&base=main&head={owner}:release/next') console.log(state.title ? 7 : '');
 else if (call === 'pr create' || call === 'pr edit') Object.assign(state, { title: value('--title'), body: value('--body') });
@@ -157,6 +165,13 @@ test('titles', () => {
   }
 });
 
+test('a path to the action through a link', (t) => {
+  const dir = mkdtempSync(join(tmpdir(), 'release-'));
+  t.after(() => rmSync(dir, { recursive: true }));
+  symlinkSync(import.meta.dirname, join(dir, 'link'));
+  assert.equal(spawnSync(process.execPath, [join(dir, 'link', 'release.mjs')], { env: { ...process.env, INPUT_TITLE: 'No type' } }).status, 1);
+});
+
 test('without a title or paths it does nothing', (t) => {
   const r = new Repo(t);
   r.commit('feat: one');
@@ -239,8 +254,16 @@ test('main has moved on', (t) => {
   assert.equal(r.tagged('v0.0.1'), '');
 });
 
+test('a branch whose name ends like main', (t) => {
+  const r = new Repo(t);
+  const old = r.commit('feat: one');
+  r.git('push', '--quiet', 'origin', `${old}:refs/heads/a/refs/heads/main`);
+  r.commit('fix: two');
+  r.want('', 'chore(release): v0.0.1');
+});
+
 test('an interrupted run', (t) => {
-  for (const step of ['release list', 'release create', 'api repos', 'pr create']) {
+  for (const step of ['release view', 'release create', 'release list', 'api repos', 'pr create']) {
     const r = new Repo(t);
     r.commit('feat: one');
     r.want('', 'chore(release): v0.0.1');
@@ -343,6 +366,9 @@ test('other tags', (t) => {
   for (const tag of ['v0.0.9', 'v0.0.10', 'v0.0.2', 'v1', 'v0.0.11-rc.1']) r.git('tag', tag);
   r.publish('v0.0.10');
   r.commit('fix: two');
+  // A tag that is not on main counts neither as the last one nor as a draft.
+  r.git('tag', 'v0.0.12', r.git('commit-tree', 'HEAD^{tree}', '-m', 'elsewhere'));
+  r.state = { ...r.state, releases: { ...r.state.releases, 'v0.0.12': true } };
   r.want('', 'chore(release): v0.0.11');
 });
 
@@ -352,6 +378,7 @@ test('hostile messages', (t) => {
   r.commit('fix: --draft=false');
   r.commit('fix: a\rtags=v9.9.9');
   r.want('', 'chore(release): v0.0.1');
+  assert.ok(!r.state.body.includes('\r'));
   assert.equal(r.state.body.match(/^- /gm).length, 3);
   r.merge();
   r.want('v0.0.1', '');

@@ -2,8 +2,8 @@
 // on the commit of main whose CI passed. The version file and the tags are the
 // state, so a run makes up for an earlier one that failed. It holds a token
 // that can write, so it uses git, gh, npm and Node.js, and no package.
-import { execFileSync } from 'node:child_process';
-import { appendFileSync, readFileSync, writeFileSync } from 'node:fs';
+import { execFileSync, spawnSync } from 'node:child_process';
+import { appendFileSync, readFileSync, realpathSync, writeFileSync } from 'node:fs';
 import { basename, dirname } from 'node:path';
 import { pathToFileURL } from 'node:url';
 
@@ -19,7 +19,7 @@ const lines = (text) => text.split('\n').map((line) => line.trim()).filter(Boole
 
 // parse returns nothing for a message that is not a Conventional Commit.
 export function parse(message) {
-  const subject = message.trim().split('\n')[0].trim();
+  const subject = message.trim().split(/[\r\n]/)[0].trim();
   const [, type, bang] = /^([a-z]+)(?:\([^()]+\))?(!)?: \S.*$/s.exec(subject) ?? [];
   if (![...releasing, ...others].includes(type)) return undefined;
   return { type, subject, breaking: bang === '!' || /^BREAKING[ -]CHANGE: /m.test(message) };
@@ -86,21 +86,29 @@ function writeVersion(file, version) {
   }
 }
 
-// The draft follows the tag, so that its notes cover what the tag holds even
-// when a run stops between the two.
-function draft(tag, previous, paths) {
+// draft drafts the release of the newest tag, unless there is one, and returns
+// whether it is still a draft. It follows the tag, so that the notes cover what
+// the tag holds even when a run stops between the two.
+function draft([tag, previous], paths) {
+  if (!tag) return false;
+  // Not from the list of releases, which can leave out a draft made just
+  // before: the tag would get a second one.
+  const view = spawnSync('gh', ['release', 'view', tag, '--json', 'isDraft', '--jq', '.isDraft'], { encoding: 'utf8' });
+  if (view.status === 0) return view.stdout.trim() === 'true';
+  if (!view.stderr?.includes('release not found')) throw new Error(`cannot read the release ${tag}: ${view.stderr ?? view.error}`);
   const args = ['--draft', '--verify-tag', '--title', tag, '--generate-notes'];
   if (previous) args.push('--notes-start-tag', previous);
   const breaking = changesSince(previous, paths, tag).filter((c) => c.breaking);
   if (breaking.length) args.push('--notes', section('Breaking changes', breaking));
   gh('release', 'create', tag, ...args);
+  return true;
 }
 
 // The comparison is on what a merge would give, because a commit that someone
 // added to the branch can change more than the version.
 function isUpToDate(commit) {
   try {
-    git('fetch', '--quiet', 'origin', branch);
+    git('fetch', '--quiet', 'origin', `refs/heads/${branch}`);
     return git('merge-tree', '--write-tree', `${commit}^`, 'FETCH_HEAD') === git('rev-parse', `${commit}^{tree}`);
   } catch {
     return false;
@@ -122,19 +130,14 @@ function release(versionFile, paths) {
   if (!paths.length) throw new Error('set paths to the files that reach users, or title to check a title');
   // A newer commit has a run of its own. This one could only undo what that
   // run does.
-  if (git('ls-remote', 'origin', 'refs/heads/main').split('\t')[0] !== git('rev-parse', 'HEAD')) {
+  // ls-remote also lists other refs that end with the name it is given.
+  if (!lines(git('ls-remote', 'origin', 'refs/heads/main')).includes(`${git('rev-parse', 'HEAD')}\trefs/heads/main`)) {
     console.log('main has moved on; its own run follows');
     return;
   }
   const tags = lines(git('tag', '--merged', 'HEAD')).filter(isVersion).sort(compare).reverse();
-  const releases = JSON.parse(gh('release', 'list', '--limit', '1000', '--json', 'tagName,isDraft'));
-  const draftMissing = () => {
-    if (!tags.length || releases.some((r) => r.tagName === tags[0])) return;
-    draft(tags[0], tags[1], paths);
-    releases.push({ tagName: tags[0], isDraft: true });
-  };
   // Also before the next tag: a run may have stopped after the last one.
-  draftMissing();
+  let isDraft = draft(tags, paths);
 
   const merged = readVersion(versionFile);
   const last = tags[0] ?? 'v0.0.0';
@@ -146,10 +149,11 @@ function release(versionFile, paths) {
     git('tag', '--force', merged);
     console.log('tagged', merged);
     tags.unshift(merged);
-    draftMissing();
+    isDraft = draft(tags, paths);
   }
   // Before the pull request, whose failure must not hold back a tagged version.
-  const drafts = tags.filter((tag) => releases.some((r) => r.isDraft && r.tagName === tag));
+  const releases = JSON.parse(gh('release', 'list', '--limit', '1000', '--json', 'tagName,isDraft'));
+  const drafts = tags.filter((tag) => (tag === tags[0] ? isDraft : releases.some((r) => r.isDraft && r.tagName === tag)));
   appendFileSync(process.env.GITHUB_OUTPUT, `tags=${drafts.join(' ')}\n`);
 
   const changes = changesSince(tags[0], paths);
@@ -164,7 +168,7 @@ function release(versionFile, paths) {
   }
 }
 
-if (import.meta.url === pathToFileURL(process.argv[1]).href) {
+if (import.meta.url === pathToFileURL(realpathSync(process.argv[1])).href) {
   const { INPUT_TITLE: title, 'INPUT_VERSION-FILE': versionFile, INPUT_PATHS: paths = '' } = process.env;
   try {
     if (title) checkTitle(title);
