@@ -9,8 +9,9 @@ import { compareVersions, describeRelease, nextVersion, parseConventionalCommit 
 const script = join(import.meta.dirname, 'release.mjs');
 
 // Stands in for GitHub: a release is "true" for a draft and "false" otherwise,
-// the next list leaves out a draft made just before, 8 is the pull request of a
-// fork, and FAIL makes the calls that start with it fail.
+// the next list leaves out the drafts made just before, 8 is the pull request
+// of a fork, and FAIL makes the calls that start with it fail. While REST is
+// down, "gh release view" does not find a published release.
 const gh = `#!/usr/bin/env node
 const { readFileSync, writeFileSync } = require('node:fs');
 const args = process.argv.slice(2), call = args.slice(0, 2).join(' ');
@@ -19,17 +20,19 @@ const value = (name) => args[args.indexOf(name) + 1];
 const fail = (text) => { console.error(text); process.exit(1); };
 if (process.env.FAIL && call.startsWith(process.env.FAIL)) fail('HTTP 502');
 if (call === 'release list') {
-  console.log(JSON.stringify(Object.entries(state.releases).filter(([tag]) => tag !== state.unlisted).map(([tagName, isDraft]) => ({ tagName, isDraft }))));
-  state.unlisted = '';
+  console.log(JSON.stringify(Object.entries(state.releases).filter(([tag]) => !state.unlisted.includes(tag)).map(([tagName, isDraft]) => ({ tagName, isDraft }))));
+  state.unlisted = [];
 } else if (call === 'release view') {
-  if (!(args[2] in state.releases)) fail('release not found');
+  if (!(args[2] in state.releases) || (state.restDown && !state.releases[args[2]])) fail('release not found');
   console.log(state.releases[args[2]]);
-}
-else if (call === 'release create') {
+} else if (call === 'api graphql') {
+  const tag = args.find((arg) => arg.startsWith('tag=')).slice('tag='.length);
+  console.log(JSON.stringify({ release: tag in state.releases ? { isDraft: state.releases[tag] } : null }));
+} else if (call === 'release create') {
   if (args[3] !== '--draft' || args[4] !== '--verify-tag') fail('not a draft of a tag');
   if (args[2] in state.releases) fail('a second release of the tag');
   state.releases[args[2]] = true;
-  state.unlisted = args[2];
+  state.unlisted.push(args[2]);
   state.notes = args.slice(2).join(' ');
 } else if (call === 'api repos/{owner}/{repo}/pulls?state=open&base=main&head={owner}:release/next') console.log(state.title ? 7 : '');
 else if (call === 'pr list') console.log(state.fork ? 8 : state.title ? 7 : '');
@@ -52,7 +55,7 @@ class Repo {
     mkdirSync(join(this.dir, 'bin'));
     writeFileSync(join(this.dir, 'bin', 'gh'), gh);
     chmodSync(join(this.dir, 'bin', 'gh'), 0o755);
-    this.state = { releases: {}, title: '', body: '', notes: '' };
+    this.state = { releases: {}, unlisted: [], title: '', body: '', notes: '' };
     this.env = { ...process.env, PATH: `${join(this.dir, 'bin')}:${process.env.PATH}`, GH_STATE: this.stateFile, GITHUB_OUTPUT: this.output, GIT_CONFIG_GLOBAL: '/dev/null' };
     for (const who of ['AUTHOR', 'COMMITTER']) Object.assign(this.env, { [`GIT_${who}_NAME`]: 't', [`GIT_${who}_EMAIL`]: 't@example.invalid' });
     mkdirSync(this.work);
@@ -266,7 +269,7 @@ test('a branch whose name ends like main', (t) => {
 });
 
 test('an interrupted run', (t) => {
-  for (const step of ['release view', 'release create', 'release list', 'api repos', 'pr create']) {
+  for (const step of ['api graphql', 'release create', 'release list', 'api repos', 'pr create']) {
     const r = new Repo(t);
     r.commit('feat: one');
     r.want('', 'chore(release): v0.0.1');
@@ -395,8 +398,18 @@ test('a draft that the list of releases leaves out', (t) => {
   r.commit('feat: one');
   r.setVersion('0.0.1');
   r.want('v0.0.1', '');
-  r.state = { ...r.state, unlisted: 'v0.0.1' };
+  r.state = { ...r.state, unlisted: ['v0.0.1'] };
   r.want('v0.0.1', '');
+});
+
+test('REST is down after a release was published', (t) => {
+  const r = new Repo(t);
+  r.commit('feat: one');
+  r.setVersion('0.0.1');
+  r.want('v0.0.1', '');
+  r.publish('v0.0.1');
+  r.state = { ...r.state, restDown: true };
+  r.want('', '');
 });
 
 test('a pull request from the branch of a fork with the same name', (t) => {
