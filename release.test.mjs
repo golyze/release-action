@@ -12,10 +12,11 @@ const script = join(import.meta.dirname, 'release.mjs');
 
 // Stands in for GitHub: a release is "true" for a draft and "false" otherwise,
 // the next list leaves out the drafts made just before, 8 is the pull request
-// of a fork, failed has the commits with a failed check, and FAIL makes the
+// of a fork, conclusions has how the check of a commit ended, and FAIL makes the
 // calls that start with it fail. While REST is down, "gh release view" does not
 // find a published release.
 const gh = `#!/usr/bin/env node
+const { execFileSync } = require('node:child_process');
 const { readFileSync, writeFileSync } = require('node:fs');
 const args = process.argv.slice(2), call = args.slice(0, 2).join(' ');
 const file = process.env.GH_STATE, state = JSON.parse(readFileSync(file, 'utf8'));
@@ -38,7 +39,11 @@ if (call === 'release list') {
   state.unlisted.push(args[2]);
   state.notes = args.slice(2).join(' ');
 } else if (call === 'api repos/{owner}/{repo}/pulls?state=open&base=main&head={owner}:release/next') console.log(state.title ? 7 : '');
-else if (/^api repos\\/{owner}\\/{repo}\\/commits\\/\\w+\\/check-runs/.test(call)) console.log(state.failed.includes(call.split('/')[4]) ? 'test' : '');
+else if (/^api repos\\/{owner}\\/{repo}\\/commits\\/\\w+\\/check-runs/.test(call)) {
+  const conclusion = state.conclusions[call.split('/')[4]];
+  const answer = { check_runs: conclusion === undefined ? [] : [{ name: 'lint', conclusion: 'success' }, { name: 'test', conclusion }] };
+  process.stdout.write(execFileSync('jq', ['--raw-output', value('--jq')], { input: JSON.stringify(answer) }));
+}
 else if (call === 'pr list') console.log(state.fork ? 8 : state.title ? 7 : '');
 else if (args[0] === 'pr' && args[2] === '8') fail('changed the pull request of a fork');
 else if (call === 'pr create' || call === 'pr edit') Object.assign(state, { title: value('--title'), body: value('--body') });
@@ -106,7 +111,7 @@ class Repo {
     mkdirSync(join(this.dir, 'bin'));
     writeFileSync(join(this.dir, 'bin', 'gh'), gh);
     chmodSync(join(this.dir, 'bin', 'gh'), 0o755);
-    this.state = { releases: {}, unlisted: [], failed: [], title: '', body: '', notes: '' };
+    this.state = { releases: {}, unlisted: [], conclusions: {}, title: '', body: '', notes: '' };
     this.env = { ...process.env, PATH: `${join(this.dir, 'bin')}:${process.env.PATH}`, GH_STATE: this.stateFile, GITHUB_OUTPUT: this.output, GIT_CONFIG_GLOBAL: '/dev/null' };
     for (const who of ['AUTHOR', 'COMMITTER']) Object.assign(this.env, { [`GIT_${who}_NAME`]: 't', [`GIT_${who}_EMAIL`]: 't@example.invalid' });
     mkdirSync(this.work);
@@ -409,21 +414,21 @@ test('a pull request that is right is left alone', (t) => {
 });
 
 test('a pull request that failed is tested again once main has moved', (t) => {
-  const r = new Repo(t);
-  r.commit('feat: one');
-  r.want('', 'chore(release): v0.0.1');
-  const failed = r.branch();
-  r.state = { ...r.state, failed: [failed] };
-  r.want('', 'chore(release): v0.0.1');
-  assert.equal(r.branch(), failed);
-  const main = r.commit('test: two', 'test/a');
-  r.want('', 'chore(release): v0.0.1');
-  const pushed = r.branch();
-  assert.notEqual(pushed, failed);
-  assert.equal(r.git('rev-parse', `${pushed}^`), main);
-  r.commit('test: three', 'test/a');
-  r.want('', 'chore(release): v0.0.1');
-  assert.equal(r.branch(), pushed);
+  // null is a check that still runs.
+  for (const [conclusion, isPushed] of [['failure', true], ['timed_out', true], ['success', false], ['cancelled', false], [null, false]]) {
+    const r = new Repo(t);
+    r.commit('feat: one');
+    r.want('', 'chore(release): v0.0.1');
+    const before = r.branch();
+    r.state = { ...r.state, conclusions: { [before]: conclusion } };
+    // Within the same second, a push would give the same commit again.
+    const { ok, log } = r.run({ GIT_COMMITTER_DATE: '2001-01-01T00:00:00Z' });
+    assert.ok(ok, log);
+    assert.equal(r.branch(), before, `${conclusion}, the same main`);
+    const main = r.commit('test: two', 'test/a');
+    r.want('', 'chore(release): v0.0.1');
+    assert.equal(r.git('rev-parse', `${r.branch()}^`) === main, isPushed, `${conclusion}, a new main`);
+  }
 });
 
 test('a pull request is put right', (t) => {
