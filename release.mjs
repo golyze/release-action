@@ -114,6 +114,15 @@ function pushedBranchMergesTo({ expected, base }) {
   }
 }
 
+const hasFailedCheck = (commit) =>
+  gh('api', `repos/{owner}/{repo}/commits/${commit}/check-runs?per_page=100`, '--paginate', '--jq', '.check_runs[] | select(.conclusion == "failure" or .conclusion == "timed_out") | .name') !== '';
+
+function pushedBranchFailedOnOlderMain(main) {
+  const pushed = commitOnOrigin(`refs/heads/${releaseBranch}`);
+  const isBehind = git('merge-base', pushed, main) !== git('rev-parse', main);
+  return isBehind && hasFailedCheck(pushed);
+}
+
 function currentReleaseStatus(tag) {
   const query = 'query($owner: String!, $name: String!, $tag: String!) { repository(owner: $owner, name: $name) { release(tagName: $tag) { isDraft } } }';
   const repository = gh('api', 'graphql', '-F', 'owner={owner}', '-F', 'name={repo}', '-f', `tag=${tag}`, '-f', `query=${query}`, '--jq', '.data.repository');
@@ -151,7 +160,8 @@ function proposeRelease({ version, changes, versionFile, openNumber }) {
   writeVersion(versionFile, version);
   git('commit', '--quiet', '--all', '--message', title);
   const pushedBranchIsEquivalent = openNumber && pushedBranchMergesTo({ expected: 'HEAD', base: 'HEAD^' });
-  if (!pushedBranchIsEquivalent) git('push', '--quiet', '--force', 'origin', `HEAD:refs/heads/${releaseBranch}`);
+  // A re-run of the failed checks would test the old main again.
+  if (!pushedBranchIsEquivalent || pushedBranchFailedOnOlderMain('HEAD^')) git('push', '--quiet', '--force', 'origin', `HEAD:refs/heads/${releaseBranch}`);
   const text = ['--title', title, '--body', describeRelease(version, changes)];
   if (openNumber) gh('pr', 'edit', openNumber, ...text);
   else gh('pr', 'create', '--base', 'main', '--head', releaseBranch, ...text);

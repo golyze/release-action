@@ -64,6 +64,11 @@ jobs:
         with:
           version-file: ${{ runner.temp }}/VERSION
           paths: no-such-file
+      # The Apps of the repositories that use the action may not read checks
+      # either, which GitHub allows in a public repository.
+      - run: gh api "repos/$GITHUB_REPOSITORY/commits/main/check-runs" --jq .total_count
+        env:
+          GH_TOKEN: ${{ github.token }}
 
   lockfile:
     runs-on: ubuntu-24.04
