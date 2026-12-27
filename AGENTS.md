@@ -4,7 +4,7 @@ This file provides guidance to coding agents when working with code in this repo
 
 [README.md](README.md) says what the action does. `release.mjs` is all of its code, and `action.yaml` declares it.
 
-- Run the tests with `node --test`. They run the action on local repositories, with a stand-in for `gh`.
+- Run the tests with `node --test`. They run the action on local repositories, with a stand-in for `gh`. One test uses the `gh` of the machine, with a stand-in for GitHub. The job `reads` in CI runs the calls that only read on GitHub itself.
 - The action holds a token that can write to a repository. It uses `git`, `gh`, `npm` and Node.js itself, and no package.
 - `golyze/golyze` and `golyze/golyze-vscode` use the action. Add an input only when one of them needs it.
 - `uses:` lines stay on version tags, and `.github/workflows/actions.lock` pins them to commits. After adding or changing a `uses:` line, run `gh actions-lock` and commit the updated lockfile.

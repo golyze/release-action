@@ -1,8 +1,10 @@
 import assert from 'node:assert/strict';
-import { execFileSync, spawnSync } from 'node:child_process';
+import { execFileSync, spawn, spawnSync } from 'node:child_process';
 import { chmodSync, existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, symlinkSync, writeFileSync } from 'node:fs';
+import { createServer } from 'node:http';
 import { tmpdir } from 'node:os';
 import { dirname, join } from 'node:path';
+import { text } from 'node:stream/consumers';
 import { test } from 'node:test';
 import { compareVersions, describeRelease, nextVersion, parseConventionalCommit } from './release.mjs';
 
@@ -42,6 +44,53 @@ else if (call === 'pr close') state.title = '';
 else fail('unexpected: ' + args.join(' '));
 writeFileSync(file, JSON.stringify(state));
 `;
+
+// Stands in for GitHub below the real gh, for what the action does with
+// releases. The script above answers as its author believes gh does, and gh
+// answers "release not found" for a published release while REST is down.
+class GitHub {
+  constructor(releases) {
+    Object.assign(this, { releases, unlisted: [], requests: [], unknown: [], failing: -1, takesEffect: false });
+  }
+
+  async listen(t, socket) {
+    const server = createServer(async (request, response) => {
+      const body = await text(request);
+      const fails = this.requests.push(`${request.method} ${request.url}`) - 1 === this.failing;
+      const [status, answer] = fails && !this.takesEffect ? [] : this.answer(request, body ? JSON.parse(body) : {});
+      response.writeHead(fails ? 502 : status, { 'content-type': 'application/json' });
+      response.end(JSON.stringify(fails ? { message: 'Server Error' } : answer));
+    });
+    t.after(() => server.close());
+    await new Promise((resolve) => server.listen(socket, resolve));
+  }
+
+  answer({ method, url }, { query = '', variables = {}, ...input }) {
+    const path = url.replace('/repos/o/r/', '');
+    const found = this.releases.find(({ tag }) => tag === (variables.tagName ?? variables.tag));
+    const repository = (value) => [200, { data: { repository: value } }];
+    if (query.includes('release(tagName')) return repository({ release: found ? { databaseId: this.releases.indexOf(found) + 1, isDraft: found.draft } : null });
+    if (query.includes('releases(')) {
+      const nodes = this.releases.filter(({ tag }) => !this.unlisted.includes(tag)).map(({ tag, draft }) => ({ tagName: tag, isDraft: draft }));
+      return repository({ releases: { nodes, pageInfo: { hasNextPage: false, endCursor: '' } } });
+    }
+    if (query.includes('__type(name: "Release")')) return [200, { data: { Release: { fields: [] } } }];
+    if (query.includes('ref(qualifiedName')) return repository({ ref: { id: 'x' } });
+    if (method === 'GET' && path.startsWith('releases/')) {
+      const release = this.releases.find(({ tag, draft }, i) => path === `releases/${i + 1}` || (path === `releases/tags/${tag}` && !draft));
+      return release ? [200, { id: this.releases.indexOf(release) + 1, tag_name: release.tag, draft: release.draft }] : [404, { message: 'Not Found' }];
+    }
+    if (path === 'releases/generate-notes') return [200, { name: input.tag_name, body: 'notes' }];
+    if (method === 'POST' && path === 'releases') {
+      this.releases.push({ tag: input.tag_name, draft: input.draft });
+      this.unlisted.push(input.tag_name);
+      return [201, { id: this.releases.length, tag_name: input.tag_name, draft: input.draft, assets: [] }];
+    }
+    if (path.startsWith('pulls?')) return [200, []];
+    this.unknown.push(query || `${method} ${url}`);
+    return [501, { message: 'the stand-in for GitHub does not know this request' }];
+  }
+}
 
 class Repo {
   constructor(t, versionFile = 'VERSION') {
@@ -117,6 +166,20 @@ class Repo {
     const inputs = { 'INPUT_VERSION-FILE': this.versionFile, INPUT_PATHS: ' src\n\n :(exclude)src/test\n' };
     const { status, stdout, stderr } = spawnSync(process.execPath, [script], { cwd: this.work, env: { ...this.env, ...inputs, ...env }, encoding: 'utf8' });
     this.git('checkout', '--quiet', '--force', 'main');
+    return { ok: status === 0, log: stdout + stderr, tags: readFileSync(this.output, 'utf8').trim().replace(/^tags=/, '') };
+  }
+
+  // runWithRealGh runs the action with the gh of this machine, on a GitHub
+  // that listens on a socket.
+  async runWithRealGh(socket) {
+    const config = join(this.dir, 'gh');
+    mkdirSync(config, { recursive: true });
+    writeFileSync(join(config, 'config.yml'), `version: "1"\nhttp_unix_socket: ${socket}\n`);
+    writeFileSync(this.output, '');
+    const env = { ...this.env, PATH: process.env.PATH, GH_CONFIG_DIR: config, GH_TOKEN: 'none', GH_REPO: 'o/r', 'INPUT_VERSION-FILE': this.versionFile, INPUT_PATHS: 'src' };
+    const child = spawn(process.execPath, [script], { cwd: this.work, env, stdio: ['ignore', 'pipe', 'pipe'] });
+    const exit = new Promise((resolve) => child.on('close', resolve));
+    const [stdout, stderr, status] = await Promise.all([text(child.stdout), text(child.stderr), exit]);
     return { ok: status === 0, log: stdout + stderr, tags: readFileSync(this.output, 'utf8').trim().replace(/^tags=/, '') };
   }
 
@@ -430,4 +493,34 @@ test('the notes of an interrupted run leave out later changes', (t) => {
   r.want('v0.0.1', 'chore(release): v0.0.2');
   assert.match(r.state.notes, /feat!: one/);
   assert.doesNotMatch(r.state.notes, /later/);
+});
+
+// GitHub fails once, on each request of a release in turn, also after a write
+// took effect. The next run must end where a run without a failure does.
+test('one failed request to GitHub, with the real gh', async (t) => {
+  const release = async (name, failing, takesEffect) => {
+    const r = new Repo(t);
+    r.commit('feat: one');
+    r.setVersion('0.0.1');
+    r.git('tag', 'v0.0.1');
+    r.git('push', '--quiet', 'origin', 'v0.0.1');
+    r.setVersion('0.0.2');
+    const github = new GitHub([{ tag: 'v0.0.1', draft: false }]);
+    const socket = join(r.dir, 'socket');
+    await github.listen(t, socket);
+    Object.assign(github, { failing, takesEffect });
+    const first = await r.runWithRealGh(socket);
+    const requests = [...github.requests];
+    Object.assign(github, { failing: -1, unlisted: [] });
+    const last = failing < 0 ? first : await r.runWithRealGh(socket);
+    assert.deepEqual(github.unknown, []);
+    assert.ok(last.ok, `${name}: ${last.log}`);
+    assert.deepEqual([last.tags, github.releases], ['v0.0.2', [{ tag: 'v0.0.1', draft: false }, { tag: 'v0.0.2', draft: true }]], name);
+    return requests;
+  };
+  const requests = await release('no failure', -1);
+  const created = requests.indexOf('POST /repos/o/r/releases');
+  assert.ok(created >= 0, requests.join('\n'));
+  await Promise.all(requests.map((request, i) => release(`${request} (request ${i + 1}) fails`, i, false)));
+  await release('the draft is made, but the answer is lost', created, true);
 });

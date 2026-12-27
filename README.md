@@ -25,7 +25,7 @@ Run it after CI has passed on `main`, on the commit that passed, with the full h
     git config user.name "$NAME"
     git config user.email "$EMAIL"
 - id: release
-  uses: golyze/release-action@v0.0.2
+  uses: golyze/release-action@vX.Y.Z
   env:
     GH_TOKEN: ${{ steps.app.outputs.token }}
   with:
